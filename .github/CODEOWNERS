@@ -1,0 +1,7 @@
+# Governance & central firmware locked to repository owner
+/.github/** @leviathan-devops
+/.gek/** @leviathan-devops
+/gek_v4/** @leviathan-devops
+/scripts/** @leviathan-devops
+/THREAT-MODEL.md @leviathan-devops
+/pyproject.toml @leviathan-devops

@@ -1,0 +1,430 @@
+name: GEK V4 Trusted Verdict Bus
+
+on:
+  workflow_call:
+    inputs:
+      edge_url:
+        required: false
+        type: string
+        default: ""
+      firmware_repo:
+        required: false
+        type: string
+        default: "leviathan-devops/factory-firmware"
+      firmware_ref:
+        required: false
+        type: string
+        default: ""
+      pr_workflow_name:
+        required: false
+        type: string
+        default: "GEK V4 PR Gate"
+    secrets:
+      GEMINI_API_KEY:
+        required: false
+  workflow_run:
+    workflows: ["GEK V4 PR Gate"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  verdict-bus:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (
+        github.event_name == 'workflow_call' ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          github.event.workflow_run.event == 'pull_request'
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: git-notes-writer-${{ github.repository }}-${{ github.event.workflow_run.head_branch || github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      checks: write
+      actions: read
+      id-token: write
+    steps:
+      - name: Checkout trusted main ONLY (never PR head)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Checkout pinned firmware scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.firmware_repo || github.repository }}
+          ref: ${{ inputs.firmware_ref || github.sha }}
+          path: .gek-firmware
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download inert verdict bundle from completed PR workflow
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gek-verdict-bundle
+          path: ${{ runner.temp }}/bundle
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Run gek_macro_judge via OIDC /gek/judge, publish JESL note & Checks annotations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CUR_REPO: ${{ github.repository }}
+          GEK_EDGE_URL: ${{ inputs.edge_url || vars.GEK_EDGE_URL }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FIRMWARE_REF_INPUT: ${{ inputs.firmware_ref }}
+          WF_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          WF_RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+        run: |
+          set -euo pipefail
+          python3 -P - <<'PY'
+          import json
+          import os
+          import pathlib
+          import re
+          import stat
+          import subprocess
+          import sys
+          import urllib.request
+
+          SHA40 = re.compile(r"^[0-9a-f]{40}\Z")
+          MAX_BUNDLE_BYTES = 2 * 1024 * 1024
+          FIRMWARE_DIR = pathlib.Path(".gek-firmware").resolve()
+          sys.path.insert(0, str(FIRMWARE_DIR))
+          from gek_v4 import REFUSAL_TOKEN_SET
+
+          def canonical_token(tok, default: str = "GEK_OPSEC_DIFF_FINDING") -> str:
+              s = str(tok or "")
+              return s if s in REFUSAL_TOKEN_SET else default
+
+          def no_dup_pairs(pairs):
+              out = {}
+              for k, v in pairs:
+                  if k in out:
+                      raise ValueError(f"duplicate JSON key: {k}")
+                  out[k] = v
+              return out
+
+          def no_nan(val):
+              raise ValueError(f"non-RFC8259 numeric constant: {val}")
+
+          def read_inert_json(path: pathlib.Path) -> dict:
+              fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+              try:
+                  st = os.fstat(fd)
+                  if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_BUNDLE_BYTES:
+                      raise ValueError("artifact failed regular-file/link/size check")
+                  raw = os.read(fd, MAX_BUNDLE_BYTES + 1)
+                  if len(raw) > MAX_BUNDLE_BYTES:
+                      raise ValueError("artifact exceeded byte limit during read")
+              finally:
+                  os.close(fd)
+              data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_dup_pairs, parse_constant=no_nan)
+              if not isinstance(data, dict):
+                  raise ValueError("artifact root must be JSON object")
+              return data
+
+          def _normalize_finding(item: dict, default_tok: str) -> dict:
+              return {
+                  "verdict": str(item.get("verdict") or "REJECT"),
+                  "token": canonical_token(item.get("token"), default_tok),
+                  "file": str(item.get("file") or "."),
+                  "line": max(1, int(item.get("line", 1) or 1)),
+                  "exact_fact": str(item.get("exact_fact") or item.get("message") or "Blocking finding")[:400],
+                  "exact_remedy": str(item.get("exact_remedy") or item.get("remedy") or "Fix finding and re-run gate.")[:300],
+                  **({"decision_id": item["decision_id"]} if item.get("decision_id") else {}),
+              }
+
+          def query_authoritative_is_draft(repo: str, head_sha: str) -> bool:
+              """Query GitHub API for authoritative PR draft status (fail-closed False on error)."""
+              token = os.environ["GH_TOKEN"]
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/commits/{head_sha}/pulls",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      prs = json.loads(resp.read().decode("utf-8"), object_pairs_hook=no_dup_pairs, parse_constant=no_nan)
+              except Exception:
+                  return False
+              if not isinstance(prs, list) or not prs:
+                  return False
+              matching = [
+                  p for p in prs
+                  if isinstance(p, dict) and str((p.get("head") or {}).get("sha") or "") == head_sha
+              ]
+              if not matching:
+                  return False
+              return all(bool(p.get("draft", False)) for p in matching)
+
+          def post_check_run(repo: str, head_sha: str, conclusion: str, note_obj: dict, findings: list[dict], level: str) -> None:
+              token = os.environ["GH_TOKEN"]
+              annotations = []
+              for f in findings[:50]:
+                  annotations.append({
+                      "path": str(f.get("file", ".")) or ".",
+                      "start_line": max(1, int(f.get("line", 1) or 1)),
+                      "end_line": max(1, int(f.get("line", 1) or 1)),
+                      "annotation_level": level,
+                      "title": str(f.get("token", "GEK_OPSEC_DIFF_FINDING"))[:120],
+                      "message": str(f.get("exact_fact") or f.get("message") or "Review finding")[:500],
+                  })
+              verdict = note_obj.get("verdict", "REJECT")
+              tok = note_obj.get("token", "NONE")
+              summary = str(note_obj.get("remedy") or f"GEK V4 verdict={verdict} token={tok} route={note_obj.get('route_target', 'none')}")
+              body = {
+                  "name": "gek-macro-judge",
+                  "head_sha": head_sha,
+                  "status": "completed",
+                  "conclusion": conclusion,
+                  "output": {
+                      "title": f"GEK V4: {verdict} ({tok})",
+                      "summary": summary[:1000],
+                      "annotations": annotations,
+                  },
+              }
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/check-runs",
+                  data=json.dumps(body, allow_nan=False).encode("utf-8"),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  if resp.status not in (200, 201):
+                      raise RuntimeError(f"Checks API returned HTTP {resp.status}")
+
+          def publish_with_note_bus(head_sha: str, base_sha: str, verdict_obj: dict) -> dict:
+              tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+              verdict_path = tmp / "gek-bus-verdict.json"
+              verdict_path.write_text(json.dumps(verdict_obj, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+              subprocess.run(["git", "config", "user.name", "gek-v4-verdict-bus[bot]"], check=True)
+              subprocess.run(["git", "config", "user.email", "gek-v4-bot@users.noreply.github.com"], check=True)
+              env = {**os.environ, "PYTHONPATH": str(FIRMWARE_DIR)}
+              cmd = [
+                  sys.executable,
+                  "-P",
+                  "-m",
+                  "gek_v4.jesl_note_bus",
+                  "--repo",
+                  ".",
+                  "--sha",
+                  head_sha,
+                  "--verdict-json",
+                  str(verdict_path),
+                  "--remote",
+                  "origin",
+              ]
+              if SHA40.match(base_sha) and base_sha != head_sha:
+                  cmd.extend(["--prior-range", f"{base_sha}..{head_sha}"])
+              proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+              if proc.returncode not in (0, 2):
+                  raise RuntimeError(f"jesl_note_bus exited {proc.returncode}: {(proc.stdout + proc.stderr)[:300]}")
+              return json.loads(proc.stdout, object_pairs_hook=no_dup_pairs, parse_constant=no_nan)
+
+          fw_ref_input = os.environ.get("FIRMWARE_REF_INPUT", "").strip()
+          if fw_ref_input and not SHA40.match(fw_ref_input):
+              sys.stderr.write(f"INVALID_FIRMWARE_REF: firmware_ref must be a 40-hex commit SHA\n")
+              sys.exit(1)
+
+          cur_repo = os.environ["CUR_REPO"]
+          wf_head_repo = os.environ.get("WF_RUN_HEAD_REPO", "")
+          if wf_head_repo and wf_head_repo != cur_repo:
+              sys.stderr.write(f"FORK_QUARANTINE_BLOCKED: {wf_head_repo} != {cur_repo}\n")
+              sys.exit(1)
+
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          bundle = read_inert_json(tmp / "bundle" / "gek-verdict-bundle.json")
+          if bundle.get("head_repository") != cur_repo:
+              sys.stderr.write("FORK_QUARANTINE_BLOCKED: bundle head_repository mismatch\n")
+              sys.exit(1)
+
+          head_sha = str(bundle.get("head_sha") or "")
+          wf_head_sha = os.environ.get("WF_RUN_HEAD_SHA", "")
+          if not SHA40.match(head_sha) or (wf_head_sha and wf_head_sha != head_sha):
+              sys.stderr.write("INVALID_HEAD_SHA: refusing non-40-hex or mismatched head_sha\n")
+              sys.exit(1)
+
+          # Fetch PR head strictly into the git object store (NEVER check out into working tree).
+          fetch_head = subprocess.run(
+              ["git", "fetch", "--no-tags", "origin", head_sha],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if fetch_head.returncode != 0:
+              sys.stderr.write(f"HEAD_FETCH_FAILED: {fetch_head.stderr[:240]}\n")
+              sys.exit(1)
+          subprocess.run(
+              ["git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          mb_proc = subprocess.run(
+              ["git", "merge-base", "origin/main", head_sha],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          base_sha = mb_proc.stdout.strip() if mb_proc.returncode == 0 else ""
+
+          # Authoritative draft state from GitHub API (never trusted from PR artifact).
+          is_draft = query_authoritative_is_draft(cur_repo, head_sha)
+
+          # Trusted recomputation of gek_mechanical using pinned .gek-firmware (never trusts artifact mechanical).
+          trusted_mech_path = tmp / "gek-trusted-mech-bundle.json"
+          env = {**os.environ, "PYTHONPATH": str(FIRMWARE_DIR)}
+          mech_cmd = [
+              sys.executable,
+              "-P",
+              "-m",
+              "gek_v4.gek_mechanical",
+              "--repo",
+              ".",
+              "--base",
+              "origin/main",
+              "--head",
+              head_sha,
+              *(["--draft"] if is_draft else []),
+              "--output",
+              str(trusted_mech_path),
+          ]
+          m_proc = subprocess.run(mech_cmd, env=env, capture_output=True, text=True, check=False)
+          if trusted_mech_path.is_file() and not trusted_mech_path.is_symlink():
+              trusted_mech = read_inert_json(trusted_mech_path)
+          else:
+              msg = (m_proc.stdout + m_proc.stderr).strip()[:300] or "trusted gek_mechanical produced no output"
+              trusted_mech = {
+                  "verdict": "REJECT",
+                  "findings": [{
+                      "verdict": "REJECT",
+                      "token": "GEK_JUDGE_UNAVAILABLE",
+                      "file": "gek_v4/gek_mechanical.py",
+                      "line": 1,
+                      "exact_fact": msg,
+                      "exact_remedy": "Inspect trusted verdict-bus mechanical run and retry.",
+                  }],
+              }
+
+          opsec = bundle.get("opsec") if isinstance(bundle.get("opsec"), dict) else {}
+          bundle_mech = bundle.get("mechanical") if isinstance(bundle.get("mechanical"), dict) else {}
+          opsec_findings = [_normalize_finding(f, "GEK_OPSEC_DIFF_FINDING") for f in (opsec.get("blocking_findings") or []) if isinstance(f, dict)]
+          mech_findings = [_normalize_finding(f, "GEK_JSON_STRICT_REJECT") for f in (trusted_mech.get("findings") or []) if isinstance(f, dict)]
+          bundle_mech_findings = [_normalize_finding(f, "GEK_TEST_EROSION_BLOCKED") for f in (bundle_mech.get("findings") or []) if isinstance(f, dict)]
+
+          annotation_level = "failure"
+          conclusion = "failure"
+          bus_findings: list[dict] = []
+
+          if (
+              opsec.get("verdict") != "PASS"
+              or trusted_mech.get("verdict") != "PASS"
+              or bundle.get("overall_status") != "PASS"
+              or bundle_mech.get("verdict") != "PASS"
+          ):
+              seen_keys: set[tuple[str, str, int, str]] = set()
+              for item in opsec_findings + mech_findings + (bundle_mech_findings if not mech_findings else []):
+                  key = (item["token"], item["file"], item["line"], item["exact_fact"])
+                  if key not in seen_keys:
+                      seen_keys.add(key)
+                      bus_findings.append(item)
+              if not bus_findings:
+                  bus_findings.append({
+                      "verdict": "REJECT",
+                      "token": "GEK_TEST_EROSION_BLOCKED",
+                      "file": "tests/",
+                      "line": 1,
+                      "exact_fact": "PR gate rejected bundle (downgrade-only fail-closed).",
+                      "exact_remedy": "Fix failing PR gate check/test suite and re-push.",
+                  })
+              lead_tok = canonical_token(bus_findings[0]["token"], "GEK_TEST_EROSION_BLOCKED")
+              verdict_input = {"verdict": "REJECT", "token": lead_tok, "findings": bus_findings}
+          elif is_draft:
+              verdict_input = {"verdict": "PASS", "token": "NONE", "findings": []}
+              conclusion = "success"
+              annotation_level = "notice"
+          else:
+              macro_out_path = tmp / "gek-macro-verdict.json"
+              cmd = [
+                  sys.executable,
+                  "-P",
+                  "-m",
+                  "gek_v4.gek_macro_judge",
+                  "--bundle",
+                  str(trusted_mech_path),
+                  "--output",
+                  str(macro_out_path),
+              ]
+              edge_url = os.environ.get("GEK_EDGE_URL", "").strip()
+              if edge_url:
+                  cmd.extend(["--edge-url", edge_url])
+              j_proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+              if macro_out_path.is_file() and not macro_out_path.is_symlink():
+                  macro = read_inert_json(macro_out_path)
+                  mv = str(macro.get("verdict") or "REJECT")
+                  m_tok = canonical_token(macro.get("token"), "GEK_JUDGE_UNAVAILABLE")
+                  mf = [_normalize_finding(f, m_tok) for f in (macro.get("findings") or []) if isinstance(f, dict)]
+                  bus_findings = mf
+                  if mv == "PASS":
+                      verdict_input = {"verdict": "PASS", "token": "NONE", "findings": []}
+                      conclusion = "success"
+                      annotation_level = "notice"
+                  elif mv == "FLAG":
+                      verdict_input = {
+                          "verdict": "FLAG",
+                          "token": canonical_token(macro.get("token"), "GEK_MACRO_GOAL_DRIFT"),
+                          "findings": mf,
+                          "gap_fingerprint": str(macro.get("gap_fingerprint") or ""),
+                      }
+                      conclusion = "success"
+                      annotation_level = "warning"
+                  else:
+                      verdict_input = {
+                          "verdict": "REJECT",
+                          "token": m_tok,
+                          "findings": mf,
+                          "gap_fingerprint": str(macro.get("gap_fingerprint") or ""),
+                      }
+                      conclusion = "failure"
+                      annotation_level = "failure"
+              else:
+                  msg = (j_proc.stdout + j_proc.stderr).strip()[:300] or "gek_macro_judge produced no verdict JSON"
+                  bus_findings = [{
+                      "verdict": "REJECT",
+                      "token": "GEK_JUDGE_UNAVAILABLE",
+                      "file": "gek_v4/gek_macro_judge.py",
+                      "line": 1,
+                      "exact_fact": msg,
+                      "exact_remedy": "Configure GEK_EDGE_URL OIDC relay or main-locked GEMINI_API_KEY and retry.",
+                  }]
+                  verdict_input = {"verdict": "REJECT", "token": "GEK_JUDGE_UNAVAILABLE", "findings": bus_findings}
+
+          note_obj = publish_with_note_bus(head_sha, base_sha, verdict_input)
+          if note_obj.get("token") == "GEK_PLATEAU_STOP_ESCALATE":
+              conclusion = "failure"
+              annotation_level = "failure"
+          post_check_run(cur_repo, head_sha, conclusion, note_obj, bus_findings, annotation_level)
+          sys.exit(0 if conclusion == "success" else 1)
+          PY

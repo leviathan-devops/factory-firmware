@@ -1,0 +1,118 @@
+{
+  "$schema": "kraken-contracts-v3-v4-frozen",
+  "frozen_at": "2026-12-23T01:37:00+03:00",
+  "immutable_zones": {
+    "jam_v1_2_0": {
+      "path": "<host-workspace-path>/jarvis-agent-manager",
+      "plugin_json_sha256": "32c84157a1b94ccf13b4d61a685ac64cdf583c49b0175ed7104a782bd9eca6ad",
+      "mcp_config_sha256": "3355f8a3ec6d809e4c2552fd4ca1b18c242ce7d88d25d5510efe198b8187e919"
+    },
+    "jfm_v2": {
+      "path": "<host-workspace-path>/jarvis-factory-manager",
+      "head": "9a71cdf"
+    },
+    "antigravity_intercom_v5_0_2": {
+      "path": "<host-workspace-path>/antigravity-intercom",
+      "head": "513b102"
+    },
+    "orca_port": 8787
+  },
+  "network_topology": {
+    "edge_worker_name": "antigravity-cloud-bridge",
+    "edge_public_url": "https://<edge-worker-host>",
+    "vpc_service_id": "<vpc-service-id>",
+    "tunnel_id": "<tunnel-id>",
+    "local_bridge_host": "<loopback-host>",
+    "local_bridge_port": 8789,
+    "systemone_cloud_endpoint": "https://generativelanguage.googleapis.com/v1beta/decisions",
+    "systemone_model": "gemini-decision-2",
+    "systemone_auth_header": "x-goog-api-key",
+    "systemone_laptop_hop_allowed": false
+  },
+  "edge_routes": {
+    "GET /health": "Stateless/DO health + version + meter summary (authed)",
+    "GET /ws": "Hibernated WebSocket Fleet Hub (ctx.acceptWebSocket, 20:1 metering, Bearer)",
+    "POST /systemone/v1/systemone": "Direct Edge -> Google Gemini Decisions API (Bearer, 0 laptop hop)",
+    "POST /systemone/v1/decisions": "Direct Edge -> Google Gemini Decisions API (Bearer or OIDC, 0 laptop hop)",
+    "POST /gek/judge": "GitHub Actions OIDC RS256 exact-claim -> UsageGuardDO -> Direct Google Gemini Decisions API",
+    "POST /github/webhook": "GitHub HMAC-SHA256 webhook receiver with delivery UUID dedup in UsageGuardDO",
+    "ALL /brain1/*": "Bearer -> UsageGuardDO -> VPC BRIDGE_ORIGIN -> <loopback-host>:8789",
+    "ALL /jdm/*": "Bearer -> UsageGuardDO -> VPC BRIDGE_ORIGIN -> <loopback-host>:8789",
+    "ALL /host/fs/*": "Bearer -> UsageGuardDO -> VPC BRIDGE_ORIGIN -> <loopback-host>:8789",
+    "ALL /host/exec/*": "Bearer -> UsageGuardDO -> VPC BRIDGE_ORIGIN -> <loopback-host>:8789",
+    "ALL /intercom/*": "Bearer -> UsageGuardDO -> VPC BRIDGE_ORIGIN -> <loopback-host>:8789",
+    "GET /fleet/*": "Bearer -> UsageGuardDO FSM state & wave tracking",
+    "POST /fleet/*": "Bearer -> UsageGuardDO FSM updates",
+    "ALL /admin/*": "Operator-only CF_ADMIN_OVERRIDE_TOKEN (ceiling/unquarantine/kill-switch/report)"
+  },
+  "usage_guard_do_contract": {
+    "binding": "USAGE_GUARD",
+    "class_name": "UsageGuardDO",
+    "migration_type": "new_sqlite_classes",
+    "set_interval_forbidden": true,
+    "daily_cap_forbidden": true,
+    "included_monthly": {
+      "worker_reqs": 10000000,
+      "do_reqs": 1000000,
+      "do_gb_sec": 400000,
+      "worker_cpu_ms": 30000000
+    },
+    "soft_alert_pct": 0.80,
+    "hard_wall_pct": 0.95,
+    "identical_loop_threshold": {"count": 30, "window_sec": 10},
+    "velocity_spike_threshold": {"count": 500, "window_sec": 60},
+    "ws_metering_ratio": 20,
+    "max_body_bytes": 16777216,
+    "max_bridge_hop": 2
+  },
+  "oidc_exact_claims": {
+    "iss": "https://token.actions.githubusercontent.com",
+    "aud": "https://<edge-worker-host>",
+    "repository_owner": "leviathan-devops",
+    "ref": "refs/heads/main",
+    "jwks_url": "https://token.actions.githubusercontent.com/.well-known/jwks"
+  },
+  "jam_agy_v3_mcp_tools": [
+    "jam_agy_cloud_spawn",
+    "jam_agy_cloud_fanout",
+    "jam_agy_cloud_run_ct",
+    "jam_agy_cloud_fleet",
+    "jam_agy_cloud_steer",
+    "jam_agy_cloud_abort",
+    "jam_agy_host_recall",
+    "jam_agy_host_fs",
+    "jam_agy_host_exec",
+    "jam_agy_bridge_submit",
+    "jam_agy_bridge_status",
+    "jam_agy_bridge_review",
+    "jam_agy_send",
+    "jam_agy_read",
+    "jam_agy_wait"
+  ],
+  "forbidden_agent_tools": ["circuit", "jam_agy_circuit", "circuit_reset"],
+  "gek_v4_refusal_tokens": [
+    "GEK_OPSEC_SECRET_DETECTED",
+    "GEK_OPSEC_WORKFLOW_UNSAFE",
+    "GEK_OPSEC_SYMLINK_ESCAPE",
+    "GEK_OPSEC_DIFF_FINDING",
+    "GEK_SPEC_TAMPER_LOCKED",
+    "GEK_IMMUTABLE_ZONE_BREACH",
+    "GEK_YAML_FORBIDDEN",
+    "GEK_JSON_STRICT_REJECT",
+    "GEK_TEST_EROSION_BLOCKED",
+    "GEK_UNWIRED_STUB_DETECTED",
+    "GEK_PROOF_CIRCULAR_OR_STALE",
+    "GEK_MACRO_GOAL_DRIFT",
+    "GEK_SEALED_INVARIANT_CONFLICT",
+    "GEK_JUDGE_UNAVAILABLE",
+    "GEK_PLATEAU_STOP_ESCALATE"
+  ],
+  "schemas": {
+    "gek_macro_policy": "gek-macro-policy-v4",
+    "gek_opsec_verdict": "gek-opsec-verdict-v4",
+    "jesl_git_note": "jesl-git-note-v1",
+    "host_exec_record": "host-exec-record-v3",
+    "usage_guard_telemetry": "usage-guard-telemetry-v3",
+    "wave_fanout_manifest": "wave-fanout-manifest-v3"
+  }
+}

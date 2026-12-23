@@ -1,0 +1,29 @@
+# Secrets & credentials
+.env
+.env.*
+*.key
+*.pem
+*.token
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+credentials.json
+
+# Databases & local state
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Python / build / editor caches
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+.DS_Store
+node_modules/
+dist/
+build/
+*.egg-info/

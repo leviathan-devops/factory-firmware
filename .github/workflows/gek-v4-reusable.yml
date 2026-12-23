@@ -1,0 +1,336 @@
+name: GEK V4 Reusable PR Gate
+
+on:
+  workflow_call:
+    inputs:
+      base_ref:
+        required: false
+        type: string
+        default: "main"
+      firmware_repo:
+        required: false
+        type: string
+        default: "leviathan-devops/factory-firmware"
+      firmware_ref:
+        required: false
+        type: string
+        default: ""
+    outputs:
+      gate_result:
+        description: "Overall Workflow A gate result"
+        value: ${{ jobs.gek-v4-required-gate.outputs.result }}
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.diff.outputs.base_sha }}
+      head_sha: ${{ steps.diff.outputs.head_sha }}
+      base_ref: ${{ steps.diff.outputs.base_ref }}
+      is_draft: ${{ steps.diff.outputs.is_draft }}
+      head_repository: ${{ steps.diff.outputs.head_repository }}
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve merge-base diff metadata
+        id: diff
+        env:
+          BASE_REF_INPUT: ${{ inputs.base_ref || github.base_ref || 'main' }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CUR_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/${BASE_REF_INPUT}:refs/remotes/origin/${BASE_REF_INPUT}"
+          HEAD_SHA="${PR_HEAD_SHA:-$(git rev-parse HEAD)}"
+          git rev-parse --verify "${HEAD_SHA}^{commit}" >/dev/null 2>&1 || git fetch --no-tags origin "${HEAD_SHA}"
+          BASE_SHA="$(git merge-base "origin/${BASE_REF_INPUT}" "${HEAD_SHA}")"
+          IS_DRAFT="false"
+          if [ "${PR_DRAFT:-false}" = "true" ]; then
+            IS_DRAFT="true"
+          fi
+          HEAD_REPO="${PR_HEAD_REPO:-${CUR_REPO}}"
+          {
+            echo "base_sha=${BASE_SHA}"
+            echo "head_sha=${HEAD_SHA}"
+            echo "base_ref=${BASE_REF_INPUT}"
+            echo "is_draft=${IS_DRAFT}"
+            echo "head_repository=${HEAD_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+  gek-opsec:
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect-changes.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout base-pinned firmware scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.firmware_repo || github.repository }}
+          ref: ${{ inputs.firmware_ref || github.event.merge_group.base_sha || github.base_ref || 'main' }}
+          path: .gek-firmware
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure PyYAML (binary wheel, no deps)
+        run: |
+          set -euo pipefail
+          python3 -P -c "import yaml" >/dev/null 2>&1 || python3 -P -m pip install --only-binary=:all: --no-deps "PyYAML==6.0.2"
+
+      - name: Install pinned gitleaks v8.24.2 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          GL_VER="8.24.2"
+          GL_SHA256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+          GL_TGZ="${RUNNER_TEMP}/gitleaks_${GL_VER}_linux_x64.tar.gz"
+          GL_DIR="${RUNNER_TEMP}/gitleaks-bin"
+          mkdir -p "${GL_DIR}"
+          curl -fsSL -o "${GL_TGZ}" "https://github.com/gitleaks/gitleaks/releases/download/v${GL_VER}/gitleaks_${GL_VER}_linux_x64.tar.gz"
+          echo "${GL_SHA256}  ${GL_TGZ}" | sha256sum -c -
+          tar -xzf "${GL_TGZ}" -C "${GL_DIR}" gitleaks
+          chmod 0755 "${GL_DIR}/gitleaks"
+          echo "${GL_DIR}" >> "${GITHUB_PATH}"
+
+      - name: Run 7-firewall OpSec scanner
+        env:
+          BASE_REF_NAME: ${{ needs.detect-changes.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.detect-changes.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          python3 -P .gek-firmware/scripts/gek_opsec.py \
+            --repo . \
+            --base "origin/${BASE_REF_NAME}" \
+            --head "${HEAD_SHA}" \
+            --require-gitleaks \
+            --output "${RUNNER_TEMP}/gek-opsec-verdict.json" \
+            --sarif "${RUNNER_TEMP}/gek-opsec.sarif"
+
+      - name: Upload OpSec verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gek-opsec-verdict
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/gek-opsec-verdict.json
+            ${{ runner.temp }}/gek-opsec.sarif
+
+  gek-mechanical:
+    needs: [detect-changes, gek-opsec]
+    if: always() && needs.detect-changes.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout target repository (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.detect-changes.outputs.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout base-pinned firmware scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.firmware_repo || github.repository }}
+          ref: ${{ inputs.firmware_ref || github.event.merge_group.base_sha || github.base_ref || 'main' }}
+          path: .gek-firmware
+          persist-credentials: false
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download OpSec verdict artifact
+        if: needs.gek-opsec.result == 'success' || needs.gek-opsec.result == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gek-opsec-verdict
+          path: ${{ runner.temp }}/opsec
+
+      - name: Run GEK V4 deterministic mechanical gate
+        env:
+          BASE_REF_NAME: ${{ needs.detect-changes.outputs.base_ref }}
+          HEAD_SHA: ${{ needs.detect-changes.outputs.head_sha }}
+          BASE_SHA: ${{ needs.detect-changes.outputs.base_sha }}
+          IS_DRAFT: ${{ needs.detect-changes.outputs.is_draft }}
+          RES_OPSEC: ${{ needs.gek-opsec.result }}
+        run: |
+          set -euo pipefail
+          if [ -f ".gek-firmware/gek_v4/gek_mechanical.py" ]; then
+            GATE_MODE_ARGS=()
+            if [ "${IS_DRAFT}" = "true" ]; then
+              GATE_MODE_ARGS+=(--draft)
+            else
+              GATE_MODE_ARGS+=(--run-tests)
+            fi
+            OPSEC_JSON="${RUNNER_TEMP}/opsec/gek-opsec-verdict.json"
+            if [ -f "${OPSEC_JSON}" ]; then
+              GATE_MODE_ARGS+=(--opsec-verdict "${OPSEC_JSON}")
+            elif [ "${RES_OPSEC}" != "success" ]; then
+              OPSEC_FALLBACK="${RUNNER_TEMP}/gek-opsec-missing.json"
+              OUT="${OPSEC_FALLBACK}" python3 -P -c 'import json, os; open(os.environ["OUT"], "w", encoding="utf-8").write(json.dumps({"$schema":"gek-opsec-verdict-v4","verdict":"REJECT","checks":{"gitleaks":"FAIL"},"blocking_findings":[{"token":"GEK_OPSEC_DIFF_FINDING","file":"<opsec>","line":1,"exact_fact":"OpSec job did not emit verdict artifact (fail-closed redaction).","exact_remedy":"Inspect gek-opsec job logs and re-run."}]}))'
+              GATE_MODE_ARGS+=(--opsec-verdict "${OPSEC_FALLBACK}")
+            fi
+            PYTHONPATH="$(pwd)/.gek-firmware" python3 -P -m gek_v4.gek_mechanical \
+              --repo . \
+              --base "origin/${BASE_REF_NAME}" \
+              --head "${HEAD_SHA}" \
+              "${GATE_MODE_ARGS[@]}" \
+              --output "${RUNNER_TEMP}/gek-mechanical-verdict.json"
+          else
+            python3 -P - <<'PY'
+          import json, os, pathlib
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "gek-mechanical-verdict.json"
+          payload = {
+              "$schema": "gek-mech-bundle-v4",
+              "base_commit": os.environ["BASE_SHA"],
+              "head_commit": os.environ["HEAD_SHA"],
+              "verdict": "REJECT",
+              "findings": [{
+                  "verdict": "REJECT",
+                  "token": "GEK_JUDGE_UNAVAILABLE",
+                  "file": ".gek-firmware/gek_v4/gek_mechanical.py",
+                  "line": 1,
+                  "exact_fact": "gek_v4/gek_mechanical.py missing in pinned firmware ref (fail-closed).",
+                  "exact_remedy": "Pin firmware_ref to a factory-firmware release commit containing gek_v4."
+              }],
+          }
+          out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+          raise SystemExit(1)
+          PY
+          fi
+
+      - name: Upload mechanical verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gek-mechanical-verdict
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/gek-mechanical-verdict.json
+
+  gek-v4-required-gate:
+    needs: [detect-changes, gek-opsec, gek-mechanical]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.aggregate.outputs.result }}
+    steps:
+      - name: Download OpSec verdict artifact
+        if: needs.gek-opsec.result == 'success' || needs.gek-opsec.result == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gek-opsec-verdict
+          path: ${{ runner.temp }}/verdicts/opsec
+
+      - name: Download mechanical verdict artifact
+        if: needs.gek-mechanical.result == 'success' || needs.gek-mechanical.result == 'failure'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: gek-mechanical-verdict
+          path: ${{ runner.temp }}/verdicts/mechanical
+
+      - name: Build inert verdict bundle and enforce required gate
+        id: aggregate
+        env:
+          RES_DETECT: ${{ needs.detect-changes.result }}
+          RES_OPSEC: ${{ needs.gek-opsec.result }}
+          RES_MECH: ${{ needs.gek-mechanical.result }}
+          BASE_SHA: ${{ needs.detect-changes.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.detect-changes.outputs.head_sha }}
+          IS_DRAFT: ${{ needs.detect-changes.outputs.is_draft }}
+          HEAD_REPO: ${{ needs.detect-changes.outputs.head_repository }}
+          CUR_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          python3 -P - <<'PY'
+          import json, os, pathlib, sys
+
+          def load_strict(path: pathlib.Path) -> dict:
+              def no_dup(pairs):
+                  d = {}
+                  for k, v in pairs:
+                      if k in d:
+                          raise ValueError(f"duplicate key: {k}")
+                      d[k] = v
+                  return d
+              def no_nan(val):
+                  raise ValueError(f"forbidden constant: {val}")
+              if not path.is_file() or path.is_symlink():
+                  return {"verdict": "REJECT", "token": "GEK_ARTIFACT_MISSING"}
+              if path.stat().st_size > 2 * 1024 * 1024:
+                  return {"verdict": "REJECT", "token": "GEK_ARTIFACT_OVERSIZED"}
+              return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_dup, parse_constant=no_nan)
+
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          opsec = load_strict(tmp / "verdicts" / "opsec" / "gek-opsec-verdict.json")
+          mech = load_strict(tmp / "verdicts" / "mechanical" / "gek-mechanical-verdict.json")
+          if opsec.get("verdict") != "PASS" or (opsec.get("checks") or {}).get("gitleaks") != "PASS":
+              mech["diff_excerpt"] = "[REDACTED: GEK_OPSEC_SECRET_DETECTED]"
+          all_ok = (
+              os.environ["RES_DETECT"] == "success"
+              and os.environ["RES_OPSEC"] == "success"
+              and os.environ["RES_MECH"] == "success"
+              and opsec.get("verdict") == "PASS"
+              and mech.get("verdict") == "PASS"
+          )
+          bundle = {
+              "$schema": "gek-verdict-bundle-v4",
+              "repository": os.environ["CUR_REPO"],
+              "head_repository": os.environ["HEAD_REPO"],
+              "event_name": os.environ["EVENT_NAME"],
+              "base_sha": os.environ["BASE_SHA"],
+              "head_sha": os.environ["HEAD_SHA"],
+              "is_draft": os.environ["IS_DRAFT"] == "true",
+              "overall_status": "PASS" if all_ok else "REJECT",
+              "opsec": opsec,
+              "mechanical": mech,
+          }
+          out = tmp / "gek-verdict-bundle.json"
+          out.write_text(json.dumps(bundle, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"result={'success' if all_ok else 'failure'}\n")
+          sys.exit(0 if all_ok else 1)
+          PY
+
+      - name: Upload inert verdict bundle artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gek-verdict-bundle
+          if-no-files-found: error
+          path: ${{ runner.temp }}/gek-verdict-bundle.json
